@@ -1369,6 +1369,69 @@ mod pipeline {
         assert!(e.px.iter().all(|v| v.is_finite()));
     }
 
+    fn place_at(p: &mut Project, seq: ItemId, track: usize, item: ItemId, start: i64, frames: i64, fx: Vec<EffectInstance>) {
+        let r = FrameRate::FPS_24;
+        let mut ti = p.make_track_item(item, TrackKind::Video, r.tick_of(start), TimeRange::new(Tick::ZERO, r.tick_of(frames)), r).unwrap();
+        ti.scale_to_frame = true;
+        for (i, e) in fx.into_iter().enumerate() {
+            ti.effects.insert(i, e);
+        }
+        p.sequence_mut(seq).unwrap().video_tracks[track].items.push(ti);
+    }
+
+    /// The held frame takes its matte from the held time too: the matte changes between frame 0
+    /// (black: nothing shows) and frame 1 (white), and frame 1 holds frame 0.
+    #[test]
+    fn posterize_time_takes_the_matte_of_the_held_frame() {
+        let r = FrameRate::FPS_24;
+        let mut p = Project::new("held-matte");
+        let mut map = SourceMap::default();
+        let matte = |c: f32, p: &mut Project, map: &mut SourceMap| {
+            add(p, map, GeneratorSource::new(Generator::ColorMatte { color: [c, c, c, 1.0] }, 64, 36, r, Tick(10 * TICKS_PER_SECOND)))
+        };
+        let black = matte(0.0, &mut p, &mut map);
+        let white = matte(1.0, &mut p, &mut map);
+        let seq = p.new_sequence("s", SequenceSettings { width: 64, height: 36, frame_rate: r, ..Default::default() }, 2, 0, None);
+        place_at(&mut p, seq, 0, black, 0, 1, vec![]);
+        place_at(&mut p, seq, 0, white, 1, 47, vec![]);
+        p.sequence_mut(seq).unwrap().video_tracks[0].enabled = false; // the matte track is not drawn
+        let mut tm = inst("track_matte");
+        set(&mut tm, "matte", ParamValue::Choice(1));
+        set(&mut tm, "composite", ParamValue::Choice(1));
+        let mut pt = inst("posterize_time");
+        setf(&mut pt, "rate", 6.0);
+        place(&mut p, seq, 1, white, vec![tm, pt]);
+        let f1 = render_sequence(&p, seq, r.tick_of(1), RenderOptions::default(), &map);
+        let lit = f1.px.chunks(4).filter(|px| px[0] > 0.5).count();
+        assert_eq!(lit, 0, "frame 1 holds frame 0's keyed picture (its matte was black)");
+        let f4 = render_sequence(&p, seq, r.tick_of(4), RenderOptions::default(), &map);
+        assert!(f4.px.chunks(4).all(|px| px[0] > 0.5), "frame 4 is a new 6 fps frame, keyed by the white matte");
+    }
+
+    /// Two tracks matting each other, each with Echo: a cycle. It renders, without nesting until
+    /// the depth limit (30 echoes per level would be exponential work).
+    #[test]
+    fn a_matte_cycle_with_echo_stays_bounded() {
+        let r = FrameRate::FPS_24;
+        let mut p = Project::new("cycle");
+        let mut map = SourceMap::default();
+        let white = add(&mut p, &mut map, GeneratorSource::new(Generator::ColorMatte { color: [1.0, 1.0, 1.0, 1.0] }, 32, 18, r, Tick(10 * TICKS_PER_SECOND)));
+        let seq = p.new_sequence("s", SequenceSettings { width: 32, height: 18, frame_rate: r, ..Default::default() }, 2, 0, None);
+        for (track, other) in [(0usize, 2u32), (1, 1)] {
+            let mut tm = inst("track_matte");
+            set(&mut tm, "matte", ParamValue::Choice(other));
+            set(&mut tm, "composite", ParamValue::Choice(1));
+            let mut echo = inst("echo");
+            setf(&mut echo, "time", -0.04);
+            setf(&mut echo, "count", 30.0);
+            place(&mut p, seq, track, white, vec![tm, echo]);
+        }
+        let t0 = std::time::Instant::now();
+        let img = render_sequence(&p, seq, r.tick_of(24), RenderOptions::default(), &map);
+        assert!(img.px.iter().all(|v| v.is_finite()));
+        assert!(t0.elapsed().as_secs_f64() < 10.0, "a matte cycle took {:?}", t0.elapsed());
+    }
+
     /// Posterize Time re-renders the held frame with the effects before it. A Track Matte Key among
     /// them needs the other tracks at the held time; without them it was skipped and the layer
     /// showed unkeyed (a stop-motion cutout became the whole plate).

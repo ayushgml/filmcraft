@@ -96,6 +96,29 @@ fn resize(img: Image, w: usize, h: usize) -> Image {
     img.transformed(w, h, &m)
 }
 
+thread_local! {
+    /// Tracks being rendered for an effect (`FxEnv::track`) on this thread, outermost first.
+    static TRACKS_IN_PROGRESS: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Marks a track as being rendered until dropped (also when a render unwinds).
+struct TrackInProgress;
+
+impl TrackInProgress {
+    fn enter(key: (usize, usize)) -> Self {
+        TRACKS_IN_PROGRESS.with(|t| t.borrow_mut().push(key));
+        TrackInProgress
+    }
+}
+
+impl Drop for TrackInProgress {
+    fn drop(&mut self) {
+        TRACKS_IN_PROGRESS.with(|t| {
+            t.borrow_mut().pop();
+        });
+    }
+}
+
 /// Effects that read other frames (skipped when rendering another frame for one of them).
 pub fn is_temporal(id: &str) -> bool {
     matches!(id, "posterize_time" | "echo" | "warp_stabilizer" | "auto_reframe")
@@ -108,10 +131,14 @@ impl FxEnv for ItemEnv<'_> {
         let mut img = resize(base, self.layer_size.0, self.layer_size.1);
         let src = crate::source_size(self.project, self.item.item).unwrap_or((1, 1));
         // The effects before the temporal one run as they would at t2, other tracks included: a
-        // Track Matte Key there samples its matte at the held time, so the held picture and its
-        // matte stay aligned. The layer still lands where it does now (layer_to_output is kept).
-        // No recursion: temporal effects are skipped below, and only they read other frames.
-        let at_t2 = ItemEnv { t: t2, ..*self };
+        // Track Matte Key there samples its matte at the held time, mapped through the clip's Motion
+        // at the held time, so the held picture is the keyed picture of t2. The compositor still
+        // places it with the Motion of now. Temporal effects are skipped below; a track that is
+        // already being rendered up the call chain is refused by `track` (no cycles).
+        let held_motion = crate::motion_matrix(self.seq, self.item, src, crate::source_par(self.project, self.item.item), self.item.effect_time_at(t2));
+        let px = self.layer_size.0.max(1) as f64 / src.0.max(1) as f64;
+        let held_to_output = Affine::scale(self.opts.scale as f64, self.opts.scale as f64).then_apply(&held_motion).then_apply(&Affine::scale(1.0 / px, 1.0 / px));
+        let at_t2 = ItemEnv { t: t2, layer_to_output: held_to_output, ..*self };
         let cx = FxCtx {
             t: self.item.effect_time_at(t2),
             px_scale: (img.w as f32 / src.0.max(1) as f32).min(crate::MAX_EFFECT_PX_SCALE),
@@ -142,6 +169,14 @@ impl FxEnv for ItemEnv<'_> {
         if index >= self.seq.video_tracks.len() {
             return None;
         }
+        // A track whose picture depends on itself (a matte on its own track, two tracks matting
+        // each other) is a cycle: refuse it rather than nest until the depth limit, which with
+        // Echo's or Posterize Time's extra frames at every level is exponential work.
+        let key = (std::ptr::from_ref(self.seq) as usize, index);
+        if TRACKS_IN_PROGRESS.with(|t| t.borrow().contains(&key)) {
+            return None;
+        }
+        let _guard = TrackInProgress::enter(key);
         let o = RenderOptions { captions: false, working_output: true, depth: self.opts.depth + 1, ..self.opts };
         Some(crate::render_seq_tracks(self.project, self.seq, self.t, o, self.sources, Some(index)))
     }
