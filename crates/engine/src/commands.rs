@@ -3833,6 +3833,12 @@ fn build() -> Vec<CommandSpec> {
                 let c = clip_p(p, "clip").ok_or_else(|| bad("effects.setParam", "need `clip`"))?;
                 let pid = str_p(p, "param").ok_or_else(|| bad("effects.setParam", "need `param`"))?.to_string();
                 let val = p.get("value").cloned().ok_or_else(|| bad("effects.setParam", "need `value`"))?;
+                // a LUT parameter holds a LUT reference: a file path is imported, an unknown name refused
+                let val = if matches!(pid.as_str(), "look_lut" | "input_lut") && p.get("mask").is_none_or(Value::is_null) {
+                    crate::color::lut_param_value(s, &pid, &val)?
+                } else {
+                    val
+                };
                 let eff = p.get("effect").cloned().unwrap_or(json!("motion"));
                 let keyframe = bool_p(p, "keyframe").unwrap_or(false);
                 // an explicit `time` outside the clip keeps its keyframe there, before the start as after

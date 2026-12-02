@@ -237,6 +237,26 @@ pub(crate) fn set_lumetri_param(s: &mut Session, clip: ClipId, idx: usize, param
     Ok(())
 }
 
+/// The value a Color Grading LUT parameter (`look_lut`, `input_lut`) may take through
+/// `effects.setParam`: "" (none) or a reference the renderer resolves (`lib:<id>`, `builtin:<id>`)
+/// as given; a path to a .cube / .3dl file is imported into the project's library first, as
+/// `lumetri.setLook {path}` does. Anything else is refused: saved as is, it would render nothing.
+pub(crate) fn lut_param_value(s: &mut Session, param: &str, v: &Value) -> Result<Value> {
+    let Some(text) = v.as_str() else { return Ok(v.clone()) }; // a wrong type is refused by setParam
+    if text.is_empty() || filmcraft_render::luts::resolve(Some(&s.project), text).is_some() {
+        return Ok(v.clone());
+    }
+    if LutFormat::from_path(text).is_some() {
+        let (id, _) = import_lut(s, text, None).map_err(|e| bad("effects.setParam", format!("`{param}`: {e}")))?;
+        return Ok(json!(format!("lib:{id}")));
+    }
+    let cmd = if param == "input_lut" { "lumetri.setInputLut" } else { "lumetri.setLook" };
+    Err(bad(
+        "effects.setParam",
+        format!("unknown LUT `{text}` for `{param}`: give lib:<id> or builtin:<id> (see lut.list), a path to a .cube or .3dl file, or use {cmd} {{clip, path}}"),
+    ))
+}
+
 fn set_lut(s: &mut Session, p: &Value, param: &str) -> Result<Value> {
     let cmd = if param == "input_lut" { "lumetri.setInputLut" } else { "lumetri.setLook" };
     let r = match (str_p(p, "path"), str_p(p, "lut")) {

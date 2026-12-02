@@ -446,3 +446,32 @@ fn export_cube_goes_through_the_host_and_refuses_a_masked_lumetri() {
     assert!(s.execute("lumetri.exportCube", json!({"path": other})).is_err());
     assert!(files.read_file(other).is_err());
 }
+
+#[test]
+fn set_param_lut_imports_a_file_path_and_refuses_an_unknown_name() {
+    let mut s = demo();
+    let clip = pick_clip(&mut s);
+    s.execute("effects.apply", json!({"clips": [clip.0], "effect": "lumetri"})).unwrap();
+    let before = mean(&s.render_program(0.125).unwrap());
+    let set = |s: &mut Session, v: &str| s.execute("effects.setParam", json!({"clip": clip.0, "effect": "lumetri", "param": "look_lut", "value": v}));
+    // a .cube path, as an agent would pass it: imported, referenced, and it renders
+    let path = tmp("setparam.cube");
+    std::fs::write(&path, Lut::from_cube(Lut3d::from_fn(17, |c| [c[2], c[1], c[0]])).to_cube()).unwrap();
+    set(&mut s, &path).unwrap();
+    let lref = lumetri_text(&s, clip, "look_lut");
+    assert!(lref.starts_with("lib:"), "{lref}");
+    assert_eq!(s.project.luts.len(), 1);
+    let after = mean(&s.render_program(0.125).unwrap());
+    assert!((after[0] - before[2]).abs() < 0.02 && (after[2] - before[0]).abs() < 0.02, "{before:?} → {after:?}");
+    // an unknown name or a missing file is refused and changes nothing
+    let e = set(&mut s, "Kodak 2383").unwrap_err().to_string();
+    assert!(e.contains("unknown LUT") && e.contains("lumetri.setLook"), "{e}");
+    assert!(set(&mut s, "/nonexistent/look.cube").is_err());
+    assert_eq!(lumetri_text(&s, clip, "look_lut"), lref);
+    // references and "" still work as before
+    set(&mut s, "builtin:look-monochrome").unwrap();
+    assert_eq!(lumetri_text(&s, clip, "look_lut"), "builtin:look-monochrome");
+    set(&mut s, "").unwrap();
+    assert_eq!(lumetri_text(&s, clip, "look_lut"), "");
+    let _ = std::fs::remove_file(&path);
+}
