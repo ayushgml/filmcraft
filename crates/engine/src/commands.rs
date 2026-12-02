@@ -3833,12 +3833,23 @@ fn build() -> Vec<CommandSpec> {
                 let c = clip_p(p, "clip").ok_or_else(|| bad("effects.setParam", "need `clip`"))?;
                 let pid = str_p(p, "param").ok_or_else(|| bad("effects.setParam", "need `param`"))?.to_string();
                 let val = p.get("value").cloned().ok_or_else(|| bad("effects.setParam", "need `value`"))?;
-                // a LUT parameter holds a LUT reference: a file path is imported, an unknown name refused
-                let val = if matches!(pid.as_str(), "look_lut" | "input_lut") && p.get("mask").is_none_or(Value::is_null) {
-                    crate::color::lut_param_value(s, &pid, &val)?
-                } else {
-                    val
-                };
+                // A LUT parameter holds a LUT reference. An unknown name is refused before any change; a
+                // file path is imported and assigned as one undo step, both rolled back if either fails.
+                if matches!(pid.as_str(), "look_lut" | "input_lut") {
+                    let masked = match p.get("mask") {
+                        None | Some(Value::Null) => false,
+                        Some(m) if m.as_u64().is_some() => true,
+                        Some(m) => return Err(bad("effects.setParam", format!("`mask` must be a mask index, got {m}"))),
+                    };
+                    if !masked && let Some(path) = crate::color::lut_param_path(s, &pid, &val)? {
+                        return s.edit_group("Change Effect Parameter", |s| {
+                            let lref = crate::color::import_lut_ref(s, &path, &pid)?;
+                            let mut q = p.clone();
+                            q["value"] = json!(lref);
+                            s.execute("effects.setParam", q)
+                        });
+                    }
+                }
                 let eff = p.get("effect").cloned().unwrap_or(json!("motion"));
                 let keyframe = bool_p(p, "keyframe").unwrap_or(false);
                 // an explicit `time` outside the clip keeps its keyframe there, before the start as after

@@ -85,10 +85,12 @@ pub(crate) fn commands() -> Vec<CommandSpec> {
 }
 
 fn import_lut(s: &mut Session, path: &str, name: Option<&str>) -> Result<(String, Value)> {
-    let text = std::fs::read_to_string(path).map_err(|e| bad("lut.import", format!("{path}: {e}")))?;
-    if text.len() > filmcraft_project::MAX_LUT_TEXT_BYTES {
-        return Err(bad("lut.import", format!("{path}: LUT source exceeds the {} byte limit", filmcraft_project::MAX_LUT_TEXT_BYTES)));
-    }
+    // through the host's file service, refusing an oversize file before reading it all
+    let bytes = s
+        .services
+        .read_file_bounded(path, filmcraft_project::MAX_LUT_TEXT_BYTES as u64)
+        .map_err(|e| bad("lut.import", format!("{path}: {e} (at most {} bytes)", filmcraft_project::MAX_LUT_TEXT_BYTES)))?;
+    let text = String::from_utf8(bytes).map_err(|_| bad("lut.import", format!("{path}: not UTF-8 text")))?;
     let fmt = LutFormat::from_path(path).ok_or_else(|| bad("lut.import", "expected a .cube or .3dl file"))?;
     let lut = Lut::parse(&text, Some(fmt)).map_err(|e| bad("lut.import", format!("{path}: {e}")))?;
     let stem = std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "LUT".into());
@@ -237,24 +239,30 @@ pub(crate) fn set_lumetri_param(s: &mut Session, clip: ClipId, idx: usize, param
     Ok(())
 }
 
-/// The value a Color Grading LUT parameter (`look_lut`, `input_lut`) may take through
-/// `effects.setParam`: "" (none) or a reference the renderer resolves (`lib:<id>`, `builtin:<id>`)
-/// as given; a path to a .cube / .3dl file is imported into the project's library first, as
-/// `lumetri.setLook {path}` does. Anything else is refused: saved as is, it would render nothing.
-pub(crate) fn lut_param_value(s: &mut Session, param: &str, v: &Value) -> Result<Value> {
-    let Some(text) = v.as_str() else { return Ok(v.clone()) }; // a wrong type is refused by setParam
+/// What `effects.setParam` does with a value for a Color Grading LUT parameter (`look_lut`,
+/// `input_lut`): `Ok(None)` keeps it ("" for none, or a reference the renderer resolves: `lib:<id>`,
+/// `builtin:<id>`; a wrong type is refused by setParam itself); `Ok(Some(path))` for a path to a
+/// .cube / .3dl file, to be imported first (as `lumetri.setLook {path}` does). Anything else is
+/// refused before any change: saved as is, it would render nothing.
+pub(crate) fn lut_param_path(s: &Session, param: &str, v: &Value) -> Result<Option<String>> {
+    let Some(text) = v.as_str() else { return Ok(None) };
     if text.is_empty() || filmcraft_render::luts::resolve(Some(&s.project), text).is_some() {
-        return Ok(v.clone());
+        return Ok(None);
     }
     if LutFormat::from_path(text).is_some() {
-        let (id, _) = import_lut(s, text, None).map_err(|e| bad("effects.setParam", format!("`{param}`: {e}")))?;
-        return Ok(json!(format!("lib:{id}")));
+        return Ok(Some(text.to_string()));
     }
     let cmd = if param == "input_lut" { "lumetri.setInputLut" } else { "lumetri.setLook" };
     Err(bad(
         "effects.setParam",
         format!("unknown LUT `{text}` for `{param}`: give lib:<id> or builtin:<id> (see lut.list), a path to a .cube or .3dl file, or use {cmd} {{clip, path}}"),
     ))
+}
+
+/// Import the LUT file at `path` into the project's library; its reference (`lib:<id>`).
+pub(crate) fn import_lut_ref(s: &mut Session, path: &str, param: &str) -> Result<String> {
+    let (id, _) = import_lut(s, path, None).map_err(|e| bad("effects.setParam", format!("`{param}`: {e}")))?;
+    Ok(format!("lib:{id}"))
 }
 
 fn set_lut(s: &mut Session, p: &Value, param: &str) -> Result<Value> {

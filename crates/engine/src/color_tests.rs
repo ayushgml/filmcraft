@@ -468,10 +468,33 @@ fn set_param_lut_imports_a_file_path_and_refuses_an_unknown_name() {
     assert!(e.contains("unknown LUT") && e.contains("lumetri.setLook"), "{e}");
     assert!(set(&mut s, "/nonexistent/look.cube").is_err());
     assert_eq!(lumetri_text(&s, clip, "look_lut"), lref);
+    // the import and the assignment are one undo step
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(lumetri_text(&s, clip, "look_lut"), "");
+    assert!(s.project.luts.is_empty(), "one Undo removes the imported LUT too");
+    s.execute("edit.redo", json!({})).unwrap();
+    assert_eq!(lumetri_text(&s, clip, "look_lut"), lref);
+    // a valid path with a bad target changes nothing: no library entry, no undo step
+    let undo_len = s.history.undo.len();
+    let path2 = tmp("setparam2.cube");
+    std::fs::write(&path2, Lut::from_cube(Lut3d::from_fn(17, |c| [c[1], c[0], c[2]])).to_cube()).unwrap();
+    for bad_target in [
+        json!({"clip": 999_999, "effect": "lumetri", "param": "look_lut", "value": path2}),
+        json!({"clip": clip.0, "effect": "no_such_effect", "param": "look_lut", "value": path2}),
+        json!({"clip": clip.0, "effect": "lumetri", "param": "look_lut", "value": path2, "keyframe": true}),
+    ] {
+        assert!(s.execute("effects.setParam", bad_target.clone()).is_err(), "{bad_target}");
+        assert_eq!(s.project.luts.len(), 1, "{bad_target}");
+        assert_eq!(s.history.undo.len(), undo_len, "{bad_target}");
+    }
+    // a malformed mask selector can't slip an unknown name past the check
+    assert!(s.execute("effects.setParam", json!({"clip": clip.0, "effect": "lumetri", "param": "look_lut", "value": "Kodak", "mask": "0"})).is_err());
+    assert_eq!(lumetri_text(&s, clip, "look_lut"), lref);
     // references and "" still work as before
     set(&mut s, "builtin:look-monochrome").unwrap();
     assert_eq!(lumetri_text(&s, clip, "look_lut"), "builtin:look-monochrome");
     set(&mut s, "").unwrap();
     assert_eq!(lumetri_text(&s, clip, "look_lut"), "");
     let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&path2);
 }
