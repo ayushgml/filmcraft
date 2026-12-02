@@ -107,6 +107,11 @@ impl FxEnv for ItemEnv<'_> {
         let base = crate::base_layer(self.project, self.seq, self.item, t2, self.opts, self.sources, self.want)?;
         let mut img = resize(base, self.layer_size.0, self.layer_size.1);
         let src = crate::source_size(self.project, self.item.item).unwrap_or((1, 1));
+        // The effects before the temporal one run as they would at t2, other tracks included: a
+        // Track Matte Key there samples its matte at the held time, so the held picture and its
+        // matte stay aligned. The layer still lands where it does now (layer_to_output is kept).
+        // No recursion: temporal effects are skipped below, and only they read other frames.
+        let at_t2 = ItemEnv { t: t2, ..*self };
         let cx = FxCtx {
             t: self.item.effect_time_at(t2),
             px_scale: (img.w as f32 / src.0.max(1) as f32).min(crate::MAX_EFFECT_PX_SCALE),
@@ -115,7 +120,7 @@ impl FxEnv for ItemEnv<'_> {
             timecode: self.tc,
             clip_name: &self.item.name,
             project: Some(self.project),
-            env: None,
+            env: Some(&at_t2),
             frame_rate: self.seq.settings.frame_rate.as_f64(),
             working: self.seq.settings.color.working,
         };

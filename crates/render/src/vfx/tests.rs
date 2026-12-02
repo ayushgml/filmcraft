@@ -1368,6 +1368,43 @@ mod pipeline {
         let e = render_sequence(&p2, seq2, r.tick_of(30), RenderOptions::default(), &map2);
         assert!(e.px.iter().all(|v| v.is_finite()));
     }
+
+    /// Posterize Time re-renders the held frame with the effects before it. A Track Matte Key among
+    /// them needs the other tracks at the held time; without them it was skipped and the layer
+    /// showed unkeyed (a stop-motion cutout became the whole plate).
+    #[test]
+    fn posterize_time_keeps_a_track_matte_before_it() {
+        let r = FrameRate::FPS_24;
+        let matte = |color: f32, p: &mut Project, map: &mut SourceMap| {
+            add(p, map, GeneratorSource::new(Generator::ColorMatte { color: [color, color, color, 1.0] }, 64, 36, r, Tick(10 * TICKS_PER_SECOND)))
+        };
+        let build = |with_posterize: bool| {
+            let mut p = Project::new("posterize-matte");
+            let mut map = SourceMap::default();
+            let black = matte(0.0, &mut p, &mut map);
+            let white = matte(1.0, &mut p, &mut map);
+            let seq = p.new_sequence("s", SequenceSettings { width: 64, height: 36, frame_rate: r, ..Default::default() }, 2, 0, None);
+            place(&mut p, seq, 0, black, vec![]);
+            // V2 white, keyed by V1's luma (black): nothing of it may show
+            let mut tm = inst("track_matte");
+            set(&mut tm, "matte", ParamValue::Choice(1));
+            set(&mut tm, "composite", ParamValue::Choice(1));
+            let mut fx = vec![tm];
+            if with_posterize {
+                let mut pt = inst("posterize_time");
+                setf(&mut pt, "rate", 6.0);
+                fx.push(pt);
+            }
+            place(&mut p, seq, 1, white, fx);
+            (p, map, seq)
+        };
+        let (p, map, seq) = build(false);
+        let keyed = render_sequence(&p, seq, r.tick_of(1), RenderOptions::default(), &map);
+        let (p2, map2, seq2) = build(true);
+        // frame 1 at 6 fps holds frame 0: the held frame is re-rendered through FxEnv::frame
+        let held = render_sequence(&p2, seq2, r.tick_of(1), RenderOptions::default(), &map2);
+        assert!(max_diff(&held, &keyed) < 1e-3, "posterize kept the key (diff {})", max_diff(&held, &keyed));
+    }
 }
 
 #[test]
